@@ -76,7 +76,8 @@ For modern UDP-based tunneling protocols—such as **QUIC** (Hysteria 2, TUIC), 
   - Anchors pacing against process startup monotonic duration (`time.Since(startTime).Nanoseconds()`).
   - Completely immune to NTP adjustments, system wall-clock stepping, and daylight saving time jumps.
 * **Lock-Free Pacing Hot Path (`Group.Reserve`)**:
-  - Atomically calculates departure timestamps via CAS on `nextTimeNano`.
+  - Atomically calculates departure timestamps via CAS on `nextTimeNano` with `MaxSafeRate = 1 << 60` upper rate clamping preventing `float64` to `uint64`/`int64` overflow, and throttles `lastActiveNano` atomic stores (`LastActiveUpdateInterval = 1s`) to eliminate multi-core cache-line ping-pong.
+  - Exposes `MonotonicNano()` for callers and guards `CancelReservation` against underflowing below the `nowNano - lag` floor (`cur <= minStart`), refunding unsent reservation bytes when `PacedPacketConn.Write` or `WriteTo` returns an error.
   - Enforces burst lag credit clamping (`GroupMaxLag = 2ms` by default, tunable via `SetMaxLag`) matching kernel `GROUP_MAX_LAG_NS`.
   - Enforces forward scheduling horizon clamping (`GroupMaxHorizon = 100ms` by default, tunable via `SetMaxHorizon`). Tail-drops excess datagrams under network backpressure, preventing unbounded goroutine sleeps and buffer bloat.
 * **Overflow Protection (`MaxSafePacketBytes`)**:
@@ -316,8 +317,8 @@ func configureCustomGuardrails() {
 
 ### `PacedPacketConn`
 * `NewPacedPacketConn(conn net.PacketConn, group *Group) *PacedPacketConn`: Instantiates the pacing wrapper with 8-byte aligned 64-bit atomics and an interruptible `closeChan`.
-* `WriteTo(p []byte, addr net.Addr) (int, error)`: Paced transmission to unaddressed endpoints using pooled `time.Timer` instances (`pacerTimerPool`) that wake immediately with `net.ErrClosed` if `Close()` is called during a pacing sleep.
-* `Write(p []byte) (int, error)`: Paced transmission for connected UDP sockets with immediate `Close()` interruption.
+* `WriteTo(p []byte, addr net.Addr) (int, error)`: Paced transmission to unaddressed endpoints using pooled `time.Timer` instances (`pacerTimerPool`) with a `delay <= 0` fast return that wake immediately with `net.ErrClosed` if `Close()` is called during a pacing sleep, and refund unsent bytes via `CancelReservation(len(p) - n)` on write error.
+* `Write(p []byte) (int, error)`: Paced transmission for connected UDP sockets with immediate `Close()` interruption and unsent reservation refund on write error.
 * `SetMinSleepThreshold(threshold time.Duration)`: Configures the micro-burst sleep smoothing floor.
 * `DroppedPackets() uint64`: Telemetry reporting datagrams dropped due to forward horizon saturation.
 * `Upstream() any`: Returns underlying unwrapped `net.PacketConn`.
