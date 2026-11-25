@@ -23,6 +23,8 @@ const (
 	MapCompactRatioThreshold      = 2                      // Ratio threshold (deleted * ratio >= total) for map compaction
 	NanosPerSecond                = 1_000_000_000          // Nanoseconds per second for time conversions
 	DefaultAckRate                = 1.0                    // Baseline ACK rate (100%) when sample count is insufficient
+	MaxSafeRate                   = uint64(1 << 60)        // Upper rate clamp preventing float64->uint64/int64 overflow
+	LastActiveUpdateInterval      = int64(time.Second)     // Throttle hot-path lastActiveNano stores to avoid cache-line ping-pong
 )
 
 // DirectionDownlinkFlag partitions group IDs directionally on bit 63 to isolate uplink/downlink pools.
@@ -35,8 +37,13 @@ var startTime = time.Now()
 
 // monotonicNano returns strictly monotonic nanoseconds from process startup.
 // It bypasses wall-clock adjustments and NTP stepping, eliminating stalls or spurious packet drops.
-func monotonicNano() int64 {
+// MonotonicNano returns strictly monotonic nanoseconds from brutaludp startup.
+func MonotonicNano() int64 {
 	return time.Since(startTime).Nanoseconds()
+}
+
+func monotonicNano() int64 {
+	return MonotonicNano()
 }
 
 func addUint64Sat(a, b uint64) uint64 {
@@ -85,6 +92,8 @@ type Group struct {
 func NewGroup(id uint64, rateBytesPerSec uint64, cwndGain uint32, manager *GroupManager) *Group {
 	if rateBytesPerSec < BrutalMinRate {
 		rateBytesPerSec = BrutalMinRate
+	} else if rateBytesPerSec > MaxSafeRate {
+		rateBytesPerSec = MaxSafeRate
 	}
 	if cwndGain == 0 {
 		cwndGain = DefaultCwndGain
@@ -163,6 +172,8 @@ func (g *Group) SentBytes() uint64 {
 func (g *Group) SetRate(rateBytesPerSec uint64) {
 	if rateBytesPerSec < BrutalMinRate {
 		rateBytesPerSec = BrutalMinRate
+	} else if rateBytesPerSec > MaxSafeRate {
+		rateBytesPerSec = MaxSafeRate
 	}
 	g.mu.Lock()
 	g.Rate = rateBytesPerSec
@@ -174,6 +185,9 @@ func (g *Group) SetRate(rateBytesPerSec uint64) {
 	eff := uint64(float64(rateBytesPerSec) / ackRate)
 	if eff < BrutalMinRate {
 		eff = BrutalMinRate
+	}
+	if eff > MaxSafeRate {
+		eff = MaxSafeRate
 	}
 	g.effectiveRate.Store(eff)
 	g.mu.Unlock()
@@ -233,6 +247,9 @@ func (g *Group) SetDisableLossCompensation(disable bool) {
 		if eff < BrutalMinRate {
 			eff = BrutalMinRate
 		}
+		if eff > MaxSafeRate {
+			eff = MaxSafeRate
+		}
 	}
 	g.effectiveRate.Store(eff)
 	g.mu.Unlock()
@@ -285,6 +302,8 @@ func (g *Group) Reserve(nowNano int64, bytes int) (delay time.Duration, ok bool)
 	effBps := g.effectiveRate.Load()
 	if effBps < BrutalMinRate {
 		effBps = BrutalMinRate
+	} else if effBps > MaxSafeRate {
+		effBps = MaxSafeRate
 	}
 	burstDuration := (int64(bytes) * NanosPerSecond) / int64(effBps)
 	lag := g.maxLagNano.Load()
@@ -313,7 +332,9 @@ func (g *Group) Reserve(nowNano int64, bytes int) (delay time.Duration, ok bool)
 		}
 		newNext := start + burstDuration
 		if g.nextTimeNano.CompareAndSwap(cur, newNext) {
-			g.lastActiveNano.Store(nowNano)
+			if nowNano-g.lastActiveNano.Load() >= LastActiveUpdateInterval {
+				g.lastActiveNano.Store(nowNano)
+			}
 			g.sentBytes.Add(uint64(bytes))
 			if departure > nowNano {
 				return time.Duration(departure - nowNano), true
@@ -335,6 +356,8 @@ func (g *Group) CancelReservation(bytes int) {
 	effBps := g.effectiveRate.Load()
 	if effBps < BrutalMinRate {
 		effBps = BrutalMinRate
+	} else if effBps > MaxSafeRate {
+		effBps = MaxSafeRate
 	}
 	burstDuration := (int64(bytes) * NanosPerSecond) / int64(effBps)
 	nowNano := monotonicNano()
@@ -345,6 +368,9 @@ func (g *Group) CancelReservation(bytes int) {
 	minStart := nowNano - lag
 	for {
 		cur := g.nextTimeNano.Load()
+		if cur <= minStart {
+			break
+		}
 		rewound := cur - burstDuration
 		if rewound < minStart {
 			rewound = minStart
@@ -380,6 +406,8 @@ func (g *Group) OnPacketSent(now time.Time, bytes int) {
 	effBps := g.effectiveRate.Load()
 	if effBps < BrutalMinRate {
 		effBps = BrutalMinRate
+	} else if effBps > MaxSafeRate {
+		effBps = MaxSafeRate
 	}
 	burstDuration := (int64(bytes) * NanosPerSecond) / int64(effBps)
 	var nowNano int64
@@ -405,7 +433,9 @@ func (g *Group) OnPacketSent(now time.Time, bytes int) {
 			break
 		}
 	}
-	g.lastActiveNano.Store(nowNano)
+	if nowNano-g.lastActiveNano.Load() >= LastActiveUpdateInterval {
+		g.lastActiveNano.Store(nowNano)
+	}
 	g.sentBytes.Add(uint64(bytes))
 }
 
@@ -468,6 +498,9 @@ func (g *Group) RecordFeedback(acked, lost uint64) {
 	eff := uint64(float64(g.rate.Load()) / g.ackRate)
 	if eff < BrutalMinRate {
 		eff = BrutalMinRate
+	}
+	if eff > MaxSafeRate {
+		eff = MaxSafeRate
 	}
 	g.effectiveRate.Store(eff)
 	g.lastUpdate = monotonicNano()
@@ -602,6 +635,8 @@ func (m *GroupManager) GetOrCreate(id uint64, rate uint64, cwndGain ...uint32) *
 			clampedRate := rate
 			if clampedRate < BrutalMinRate {
 				clampedRate = BrutalMinRate
+			} else if clampedRate > MaxSafeRate {
+				clampedRate = MaxSafeRate
 			}
 			if clampedRate != g.rate.Load() {
 				g.SetRate(clampedRate)
