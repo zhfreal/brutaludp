@@ -1,6 +1,7 @@
 package brutaludp
 
 import (
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -340,5 +341,32 @@ func TestGroupCancelReservationClampsAtLagFloor(t *testing.T) {
 	minFloor := monotonicNano() - int64(g.MaxLag()) - int64(5*time.Millisecond)
 	if got := g.nextTimeNano.Load(); got < minFloor {
 		t.Fatalf("expected nextTimeNano (%d) >= lag floor (%d)", got, minFloor)
+	}
+}
+
+func TestGroupZeroValueManagerAndHorizonOverflowGuard(t *testing.T) {
+	// Zero-value GroupManager must initialize its map lazily without panicking.
+	var mgr GroupManager
+	defer mgr.Close()
+	mgr.SetMaxGroups(1)
+
+	g1 := mgr.GetOrCreate(1, BrutalMinRate)
+	if g1 == nil {
+		t.Fatal("expected first group creation to succeed")
+	}
+	g1.Release()
+
+	// Emergency sweep must trigger even immediately on first saturation.
+	g2 := mgr.GetOrCreate(2, BrutalMinRate)
+	if g2 == nil {
+		t.Fatal("expected emergency sweep to evict idle group and allow g2")
+	}
+	defer g2.Release()
+
+	// Extreme MaxHorizon must saturate to MaxInt64 instead of wrapping negative.
+	g2.SetMaxHorizon(time.Duration(math.MaxInt64))
+	delay, ok := g2.Reserve(monotonicNano()+1_000_000, 1000)
+	if !ok || delay < 0 {
+		t.Fatalf("expected Reserve to succeed without int64 wrap-around, got delay=%v ok=%v", delay, ok)
 	}
 }

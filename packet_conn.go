@@ -76,6 +76,10 @@ func (c *PacedPacketConn) sleepWithClose(delay time.Duration) error {
 		return nil
 	}
 	t := pacerTimerPool.Get().(*time.Timer)
+	select {
+	case <-t.C:
+	default:
+	}
 	t.Reset(delay)
 	select {
 	case <-t.C:
@@ -190,8 +194,13 @@ func (c *PacedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return 0, net.ErrClosed
 	}
 	n, err := c.PacketConn.WriteTo(p, addr)
-	if err != nil && c.group != nil && n < len(p) {
-		c.group.CancelReservation(len(p) - n)
+	if err != nil && c.group != nil {
+		if n < 0 {
+			n = 0
+		}
+		if n < len(p) {
+			c.group.CancelReservation(len(p) - n)
+		}
 	}
 	return n, err
 }
@@ -226,8 +235,13 @@ func (c *PacedPacketConn) Write(p []byte) (int, error) {
 			return 0, net.ErrClosed
 		}
 		n, err := conn.Write(p)
-		if err != nil && c.group != nil && n < len(p) {
-			c.group.CancelReservation(len(p) - n)
+		if err != nil && c.group != nil {
+			if n < 0 {
+				n = 0
+			}
+			if n < len(p) {
+				c.group.CancelReservation(len(p) - n)
+			}
 		}
 		return n, err
 	}

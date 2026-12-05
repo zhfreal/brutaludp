@@ -1,6 +1,7 @@
 package brutaludp
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -315,7 +316,15 @@ func (g *Group) Reserve(nowNano int64, bytes int) (delay time.Duration, ok bool)
 		horizon = int64(GroupMaxHorizon)
 	}
 	minStart := nowNano - lag
-	maxStart := nowNano + horizon
+	if nowNano < 0 && lag > nowNano-math.MinInt64 {
+		minStart = math.MinInt64
+	}
+	var maxStart int64
+	if nowNano > 0 && horizon > math.MaxInt64-nowNano {
+		maxStart = math.MaxInt64
+	} else {
+		maxStart = nowNano + horizon
+	}
 
 	for {
 		cur := g.nextTimeNano.Load()
@@ -628,6 +637,9 @@ func (m *GroupManager) GetOrCreate(id uint64, rate uint64, cwndGain ...uint32) *
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.groups == nil {
+		m.groups = make(map[uint64]*Group)
+	}
 	if g, ok := m.groups[id]; ok {
 		g.Acquire()
 		g.lastActiveNano.Store(monotonicNano())
@@ -656,7 +668,7 @@ func (m *GroupManager) GetOrCreate(id uint64, rate uint64, cwndGain ...uint32) *
 	if len(m.groups) >= maxGroups {
 		nowNano := monotonicNano()
 		lastSweep := m.lastEmergencySweepNano.Load()
-		if nowNano-lastSweep >= int64(EmergencySweepMinInterval) {
+		if lastSweep == 0 || nowNano-lastSweep >= int64(EmergencySweepMinInterval) {
 			m.lastEmergencySweepNano.Store(nowNano)
 			m.cleanupIdleLocked(0) // Throttled emergency sweep of unreferenced groups
 		}
